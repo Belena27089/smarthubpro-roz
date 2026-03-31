@@ -1,0 +1,220 @@
+<?php
+/**
+ * 2020 SmartHub
+ *
+ * Обновлённая логика синхронизации остатков + логирование
+ */
+class SmartStock extends ObjectModel
+{
+    public $id_product;
+    public $id_product_attribute;
+    public $q_warehouse;
+
+    public static $definition = array(
+        'table' => 'stock',
+        'primary' => 'id_stock',
+        'fields' => array(
+            'id_product'           => array('type' => self::TYPE_INT),
+            'id_product_attribute' => array('type' => self::TYPE_INT),
+            'q_warehouse'          => array('type' => self::TYPE_STRING),
+        ),
+    );
+
+    protected $webserviceParameters = array(
+        'objectMethods' => array('add' => 'addWs'),
+        'objectNodeName' => 'smart_stock',
+        'objectsNodeName' => 'smart_stocks',
+        'fields' => [
+            'id_product' => ['required' => true],
+            'id_product_attribute' => [],
+            'q_warehouse' => [],
+        ],
+    );
+
+    public function addWs($null_values = false)
+{
+    $id_product = (int) $this->id_product;
+    $id_product_attribute = (int) $this->id_product_attribute;
+    $sync_time = date('Y-m-d H:i:s');
+
+    $log_file_main = _PS_ROOT_DIR_.'/var/log/smartstock_update.log';
+    $log_file_test = _PS_ROOT_DIR_.'/smartstock_test.log';
+    $log_file_call = _PS_ROOT_DIR_.'/zzz_addws_called.log';
+
+    $log = function ($text) use ($log_file_main, $log_file_test) {
+        file_put_contents($log_file_main, $text, FILE_APPEND);
+        file_put_contents($log_file_test, $text, FILE_APPEND);
+    };
+
+    // Лог вызова
+    file_put_contents($log_file_call, "[$sync_time] addWs called\n", FILE_APPEND);
+    file_put_contents($log_file_call, "[$sync_time] RAW q_warehouse: " . print_r($this->q_warehouse, true) . "\n", FILE_APPEND);
+
+    $warehouses = is_string($this->q_warehouse)
+        ? json_decode($this->q_warehouse, true)
+        : $this->q_warehouse;
+
+    if (json_last_error() !== JSON_ERROR_NONE) {
+        file_put_contents($log_file_call, "[$sync_time] JSON ERROR: " . json_last_error_msg() . "\n", FILE_APPEND);
+        return false;
+    }
+
+    $log("=== $sync_time ===\n▶ Запрос от 1С на товар ID: $id_product | Атрибут: $id_product_attribute\n");
+
+    if (empty($warehouses)) {
+        $log("⚠️ Пустой список складов (q_warehouse)\n\n");
+        return false;
+    }
+
+    // Карта: id => name для существующих складов
+    $existing = Db::getInstance()->executeS('SELECT id_warehouse, name FROM '._DB_PREFIX_.'warehouse WHERE deleted = 0');
+    $existing_ids = array_column($existing, 'name', 'id_warehouse');
+    $existing_names = array_flip($existing_ids);
+
+    // Обнуляем остатки
+    Db::getInstance()->execute('
+        UPDATE `'._DB_PREFIX_.'stock`
+        SET physical_quantity = 0, usable_quantity = 0
+        WHERE id_product = '.$id_product.'
+          AND id_product_attribute = '.$id_product_attribute
+    );
+
+    foreach ($warehouses as $entry) {
+        // Новая структура: [id_warehouse, physical, usable, name]
+        $id_warehouse = (int)$entry[0];
+        $qty_physical = (int)$entry[1];
+        $qty_usable = (int)$entry[2];
+        $name = isset($entry[3]) ? trim($entry[3]) : '';
+
+        // Если склад с таким ID уже существует — используем как есть
+        if (!isset($existing_ids[$id_warehouse])) {
+            if ($name && isset($existing_names[$name])) {
+                $id_warehouse = (int)$existing_names[$name]; // нашли по имени
+                $log("ℹ️ Использован склад по имени «$name» с ID: $id_warehouse\n");
+            } elseif ($name) {
+                // Создаём новый склад
+                Db::getInstance()->execute('
+                    INSERT INTO `'._DB_PREFIX_.'warehouse`
+                        (id_currency, id_address, id_employee, reference, name, management_type, deleted)
+                    VALUES (1, 0, 1, "API", "'.pSQL($name).'", "WA", 0)
+                ');
+                $id_warehouse = (int)Db::getInstance()->Insert_ID();
+                $log("🆕 Создан новый склад «$name» с ID: $id_warehouse\n");
+            } else {
+                $log("❌ Пропущен склад: отсутствует ID и имя\n");
+                continue;
+            }
+        }
+
+        $this->setWarehouseQtyNull($id_product, $id_warehouse);
+
+        $ok = $this->setWarehouseByProduct(
+            $id_product,
+            $id_warehouse,
+            $id_product_attribute,
+            $qty_physical,
+            $qty_usable
+        );
+
+        if (!$ok) {
+            $log("❌ Ошибка при обновлении склада $id_warehouse\n");
+        } elseif ($qty_physical == 0 && $qty_usable == 0) {
+            $log("⚠️ Нулевые остатки: склад $id_warehouse\n");
+        } else {
+            $log("✅ Склад $id_warehouse: физ=$qty_physical / доступно=$qty_usable\n");
+        }
+    }
+
+    // Обновляем общее количество и дату синхронизации
+    Db::getInstance()->execute('
+        UPDATE `'._DB_PREFIX_.'stock_available` sa
+        SET sa.quantity = (
+            SELECT IFNULL(SUM(physical_quantity), 0)
+            FROM `'._DB_PREFIX_.'stock` st
+            LEFT JOIN `'._DB_PREFIX_.'warehouse` wh ON st.id_warehouse = wh.id_warehouse
+            WHERE sa.id_product = st.id_product AND wh.deleted = 0
+        )
+        WHERE sa.id_product = '.$id_product
+    );
+
+    Db::getInstance()->execute('
+        UPDATE `'._DB_PREFIX_.'product`
+        SET date_stock_sync = "'.$sync_time.'"
+        WHERE id_product = '.$id_product
+    );
+
+    $log("🕓 Обмен завершён: $sync_time\n\n");
+
+    $this->id = (int) Db::getInstance()->getValue('
+        SELECT id_stock
+        FROM `'._DB_PREFIX_.'stock`
+        WHERE id_product = '.(int)$id_product.'
+          AND id_product_attribute = '.(int)$id_product_attribute.'
+        ORDER BY id_stock ASC
+    ');
+
+    return true;
+}
+
+
+
+    public function setWarehouseQtyNull($id_product, $id_warehouse)
+    {
+        $ids = $this->getWarehouseByProduct($id_product, $id_warehouse);
+        if (!empty($ids)) {
+            $strIds = implode(',', array_map('intval', $ids));
+            return Db::getInstance()->execute(
+                'UPDATE `'._DB_PREFIX_.'stock`
+                 SET physical_quantity = 0, usable_quantity = 0
+                 WHERE id_stock IN ('.$strIds.')'
+            );
+        }
+        return false;
+    }
+
+    public function setWarehouseByProduct($id_product, $id_warehouse, $id_product_attribute = 0, $physical_quantity = 0, $usable_quantity = 0)
+    {
+        $now = date('Y-m-d H:i:s');
+
+        if (!$id_stock = $this->getRowWarehouseByProduct($id_product, $id_product_attribute, $id_warehouse)) {
+            return Db::getInstance()->execute('
+                INSERT INTO `'._DB_PREFIX_.'stock`
+                    (id_product, id_product_attribute, id_warehouse, physical_quantity, usable_quantity, date_updated)
+                VALUES 
+                    ('.$id_product.', '.$id_product_attribute.', '.$id_warehouse.', '.$physical_quantity.', '.$usable_quantity.', "'.$now.'")
+                ON DUPLICATE KEY UPDATE
+                    physical_quantity = '.$physical_quantity.', 
+                    usable_quantity = '.$usable_quantity.',
+                    date_updated = "'.$now.'"'
+            );
+        } else {
+            return Db::getInstance()->execute('
+                UPDATE `'._DB_PREFIX_.'stock`
+                SET 
+                    physical_quantity = '.$physical_quantity.', 
+                    usable_quantity = '.$usable_quantity.',
+                    date_updated = "'.$now.'"
+                WHERE id_stock = ' . (int) $id_stock);
+        }
+    }
+
+    public function getWarehouseByProduct($id_product, $id_warehouse)
+    {
+        $result = Db::getInstance()->executeS('
+            SELECT id_stock FROM `'._DB_PREFIX_.'stock`
+            WHERE id_product = '.(int)$id_product.'
+              AND id_warehouse = '.(int)$id_warehouse
+        );
+        return array_column($result, 'id_stock');
+    }
+
+    public function getRowWarehouseByProduct($id_product, $id_product_attribute, $id_warehouse)
+    {
+        return Db::getInstance()->getValue('
+            SELECT id_stock FROM `'._DB_PREFIX_.'stock`
+            WHERE id_product = '.(int)$id_product.'
+              AND id_product_attribute = '.(int)$id_product_attribute.'
+              AND id_warehouse = '.(int)$id_warehouse
+        );
+    }
+}

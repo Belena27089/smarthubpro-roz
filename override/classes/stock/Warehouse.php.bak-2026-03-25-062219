@@ -1,0 +1,41 @@
+<?php
+
+/**
+ * Override WarehouseCore to prevent duplicate warehouse creation and log attempts.
+ */
+class Warehouse extends WarehouseCore
+{
+    /**
+     * Override add() to avoid duplicate warehouse creation and log attempts.
+     *
+     * @param bool $autodate
+     * @param bool $null_values
+     * @return bool
+     */
+    public function add($autodate = true, $null_values = false)
+    {
+        // Проверка на существующий склад по имени
+        $query = new DbQuery();
+        $query->select('id_warehouse');
+        $query->from('warehouse');
+        $query->where('name = "' . pSQL($this->name) . '"');
+        $query->where('deleted = 0');
+
+        $existing_id = Db::getInstance()->getValue($query);
+
+        $log_message = "[" . date('Y-m-d H:i:s') . "] ";
+        $log_path = _PS_ROOT_DIR_ . '/var/log/warehouse_override.log';
+
+        if ($existing_id) {
+            $log_message .= "Склад с именем '{$this->name}' уже существует (id = $existing_id). Новый не создается.\n";
+            file_put_contents($log_path, $log_message, FILE_APPEND);
+            return true; // Не создаём новый склад
+        } else {
+            $log_message .= "Создание нового склада с именем '{$this->name}'.\n";
+        }
+
+        file_put_contents($log_path, $log_message, FILE_APPEND);
+
+        return parent::add($autodate, $null_values);
+    }
+}
